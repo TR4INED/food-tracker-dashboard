@@ -1,0 +1,17 @@
+{
+    "name": "Food, macros and every amino acid",
+    "short_name": "Amino",
+    "description": "USDA-measured macros and the full amino acid profile of 1,123 foods, per 100 g, with a meal builder, a leucine target and a daily log.",
+    "start_url": "./",
+    "scope": "./",
+    "display": "standalone",
+    "orientation": "any",
+    "background_color": "#0E1311",
+    "theme_color": "#0E1311",
+    "categories": ["health", "food", "productivity"],
+    "icons": [
+        { "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+        { "src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+        { "src": "./icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+    ]
+}
