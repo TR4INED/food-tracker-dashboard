@@ -1,6 +1,9 @@
-// Offline shell for the dashboard. Everything it caches is this site's own files.
-// Bump CACHE when the build changes so devices pick up the new version.
-const CACHE = 'amino-2026-12-11-1';
+// Offline shell for the dashboard. Everything it touches is this site's own files.
+// The page, its stylesheet and its script go to the network first, so a new build
+// shows up on the next load; the cached copy is the offline fallback. Fonts and
+// icons are served from the cache and refreshed in the background.
+// Bump CACHE whenever the build changes.
+const CACHE = 'amino-2026-12-11-2';
 const ASSETS = [
     './',
     './index.html',
@@ -39,16 +42,31 @@ self.addEventListener('fetch', (event) => {
     const url = new URL(request.url);
     if (url.origin !== self.location.origin) return;
 
-    event.respondWith(
-        caches.match(request, { ignoreSearch: true }).then((hit) => {
-            if (hit) return hit;
-            return fetch(request)
+    const fresh = request.mode === 'navigate' || request.destination === 'style' || request.destination === 'script';
+
+    if (fresh) {
+        event.respondWith(
+            fetch(request)
                 .then((response) => {
                     const copy = response.clone();
                     caches.open(CACHE).then((cache) => cache.put(request, copy));
                     return response;
                 })
-                .catch(() => caches.match('./index.html'));
+                .catch(() => caches.match(request, { ignoreSearch: true }).then((hit) => hit || caches.match('./index.html'))),
+        );
+        return;
+    }
+
+    event.respondWith(
+        caches.match(request, { ignoreSearch: true }).then((hit) => {
+            const network = fetch(request)
+                .then((response) => {
+                    const copy = response.clone();
+                    caches.open(CACHE).then((cache) => cache.put(request, copy));
+                    return response;
+                })
+                .catch(() => hit);
+            return hit || network;
         }),
     );
 });
