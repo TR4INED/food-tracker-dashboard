@@ -1,0 +1,38 @@
+# Deploys the built site in this repository to GitHub Pages.
+#
+# Held in reserve: the repo currently deploys through GitHub's built-in
+# "deploy from a branch" builder, which is the workflow that got stuck in
+# December 2026. Switching Pages to "GitHub Actions" and adding this file
+# deploys the same files from the root of main without that queue.
+#
+# Only publish files that are already in the repo; nothing is built here.
+name: Deploy to Pages
+
+on:
+    push:
+        branches: [main]
+    workflow_dispatch:
+
+permissions:
+    contents: read
+    pages: write
+    id-token: write
+
+concurrency:
+    group: pages-deploy
+    cancel-in-progress: true
+
+jobs:
+    deploy:
+        runs-on: ubuntu-latest
+        environment:
+            name: github-pages
+            url: ${{ steps.deployment.outputs.page_url }}
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/configure-pages@v5
+            - uses: actions/upload-pages-artifact@v3
+              with:
+                  path: .
+            - id: deployment
+              uses: actions/deploy-pages@v4
