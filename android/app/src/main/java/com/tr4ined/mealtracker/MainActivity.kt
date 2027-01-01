@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -71,12 +72,12 @@ class MainActivity : ComponentActivity() {
     private var loaded = false
     private var syncing = false
 
-    private val client: HealthConnectClient? by lazy {
-        try {
-            HealthConnectClient.getOrCreate(this)
-        } catch (e: Throwable) {
-            null
-        }
+    /* Not cached: if Health Connect gets installed or updated while the app is
+       open, the next look has to see it. */
+    private fun hcClient(): HealthConnectClient? = try {
+        HealthConnectClient.getOrCreate(this)
+    } catch (e: Throwable) {
+        null
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -131,7 +132,7 @@ class MainActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this) {
             if (webView.canGoBack()) webView.goBack() else finish()
         }
-        if (hcStatus() == HealthConnectClient.SDK_AVAILABLE) {
+        if (probe().ready) {
             refresh(firstLoad = true)
         } else {
             loaded = true
@@ -180,7 +181,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun syncNow(): Boolean {
-        val c = client ?: run {
+        val c = hcClient() ?: run {
             setState("unavailable", "", 0L)
             return false
         }
@@ -255,13 +256,47 @@ class MainActivity : ComponentActivity() {
         false
     }
 
-    private fun detail(): String {
-        val state = when (hcStatus()) {
-            HealthConnectClient.SDK_AVAILABLE -> "ready"
-            HealthConnectClient.SDK_UNAVAILABLE_PROVIDER_UPDATE_REQUIRED -> "needs an update"
-            else -> "not installed"
+    /**
+     * What Health Connect actually looks like on this phone. The SDK's own
+     * answer is not enough on its own: a phone can answer "available" with an
+     * app that is not installed, is turned off, or has no screens to show.
+     */
+    private fun probe(): Probe {
+        var installed = false
+        var enabled = false
+        var version = ""
+        try {
+            val info = packageManager.getPackageInfo(HC_PACKAGE, 0)
+            installed = true
+            version = info.versionName ?: ""
+            enabled = info.applicationInfo?.enabled == true
+        } catch (e: Throwable) {
+            installed = false
         }
-        return "Android " + Build.VERSION.RELEASE + " \u00b7 Health Connect " + state
+        return Probe(
+            android = Build.VERSION.RELEASE ?: "?",
+            installed = installed,
+            enabled = enabled,
+            version = version,
+            sdk = hcStatus(),
+            screens = hcUiPresent()
+        )
+    }
+
+    private fun detail(): String {
+        val p = probe()
+        val parts = ArrayList<String>()
+        parts.add("Android " + p.android)
+        if (!p.installed) {
+            parts.add("Health Connect not installed")
+        } else if (!p.enabled) {
+            parts.add("Health Connect turned off")
+        } else {
+            parts.add("Health Connect " + (if (p.version.isEmpty()) "installed" else p.version))
+        }
+        parts.add("sdk " + p.sdk)
+        if (!p.screens) parts.add("no screens")
+        return parts.joinToString(" \u00b7 ")
     }
 
     private fun ask() {
@@ -329,24 +364,61 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showUnavailable() {
-        if (hcStatus() == HealthConnectClient.SDK_UNAVAILABLE_PROVIDER_UPDATE_REQUIRED) {
-            showStrip(
+        val p = probe()
+        when {
+            !p.installed -> showStrip(
+                "Health Connect is not on this phone. It is the free app from Google that reads the steps Samsung Health already counts.",
+                "Play Store",
+                detail(),
+                "Try anyway",
+                { openPlayStore() },
+                { ask() }
+            )
+            !p.enabled -> showStrip(
+                "Health Connect is on this phone but turned off.",
+                "Turn it on",
+                detail(),
+                "Play Store",
+                { openAppInfo() },
+                { openPlayStore() }
+            )
+            p.sdk == HealthConnectClient.SDK_UNAVAILABLE_PROVIDER_UPDATE_REQUIRED -> showStrip(
                 "Health Connect is on this phone but too old to share steps. Update it, then come back.",
                 "Update",
                 detail(),
-                null,
+                "Play Store",
                 { openPlayStore() },
-                {}
+                { openAppInfo() }
             )
-        } else {
-            showStrip(
-                "Health Connect is not on this phone. It is the free app from Google that reads the steps Samsung Health already counts.",
-                "Get it",
+            !p.screens -> showStrip(
+                "Health Connect is on this phone but its screens are not opening. Updating it from the Play Store usually brings them back.",
+                "Play Store",
                 detail(),
-                null,
+                "Try anyway",
                 { openPlayStore() },
-                {}
+                { ask() }
             )
+            else -> showStrip(
+                "Health Connect is not ready on this phone yet.",
+                "Play Store",
+                detail(),
+                "Try anyway",
+                { openPlayStore() },
+                { ask() }
+            )
+        }
+    }
+
+    private fun openAppInfo() {
+        try {
+            startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + HC_PACKAGE)
+                )
+            )
+        } catch (e: Throwable) {
+            openPlayStore()
         }
     }
 
@@ -356,7 +428,9 @@ class MainActivity : ComponentActivity() {
         val failed = prefs.getBoolean("askFailed", false)
         when (status) {
             "permission" -> {
-                if (!hcUiPresent()) {
+                if (!probe().ready) {
+                    showUnavailable()
+                } else if (!probe().screens) {
                     showStrip(
                         "Health Connect is on this phone but its screens are not opening. Install or update it, then come back.",
                         "Play Store",
@@ -527,6 +601,18 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface
         fun isAndroidApp(): Boolean = true
+    }
+
+    private data class Probe(
+        val android: String,
+        val installed: Boolean,
+        val enabled: Boolean,
+        val version: String,
+        val sdk: Int,
+        val screens: Boolean
+    ) {
+        val ready: Boolean
+            get() = installed && enabled && sdk == HealthConnectClient.SDK_AVAILABLE
     }
 
     private companion object {
