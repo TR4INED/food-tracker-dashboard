@@ -1,0 +1,74 @@
+# Builds the phone app (the dashboard in a WebView plus Health Connect steps)
+# and publishes the APK on a release, so it can be installed straight from the
+# phone. Nothing is built on anyone's laptop.
+name: Build the Android app
+
+on:
+    push:
+        branches: [main]
+        paths:
+            - "android/**"
+            - "phone-steps.js"
+            - ".github/workflows/android.yml"
+    workflow_dispatch:
+
+permissions:
+    contents: write
+
+concurrency:
+    group: android-build
+    cancel-in-progress: true
+
+jobs:
+    build:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Put the signing key back
+              run: |
+                  mkdir -p android/keystore
+                  base64 -d android/keystore/mealtracker.jks.b64 > android/keystore/mealtracker.jks
+                  ls -l android/keystore/mealtracker.jks
+
+            - uses: actions/setup-java@v4
+              with:
+                  distribution: temurin
+                  java-version: "17"
+
+            - name: Make sure the Android platform is there
+              run: |
+                  SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+                  if [ -x "$SDKMANAGER" ]; then
+                    yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+                    "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" > /dev/null 2>&1 || true
+                  fi
+
+            - uses: gradle/actions/setup-gradle@v4
+              with:
+                  gradle-version: "8.9"
+
+            - name: Build
+              run: gradle --no-daemon -p android assembleDebug
+
+            - name: Check the APK is there
+              run: |
+                  set -e
+                  APK=android/app/build/outputs/apk/debug/app-debug.apk
+                  test -f "$APK"
+                  ls -l "$APK"
+                  cp "$APK" "meal-tracker-${GITHUB_RUN_NUMBER}.apk"
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: meal-tracker-apk
+                  path: meal-tracker-*.apk
+
+            - uses: softprops/action-gh-release@v2
+              with:
+                  tag_name: app-${{ github.run_number }}
+                  name: meal tracker++ app build ${{ github.run_number }}
+                  body: |
+                      The dashboard on the phone, with today's steps read from Health Connect
+                      (where Samsung Health writes them). Signed and ready to install.
+                  files: meal-tracker-*.apk
