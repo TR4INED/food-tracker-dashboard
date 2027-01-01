@@ -77,8 +77,10 @@
         var today = dayKey(new Date());
         if (payload.date && payload.date !== today) return false;
 
+        /* The dashboard's own default body weight, used until one is set on the
+           Burn tab, so the first day is not skipped. */
         var lb = weightLb(readJson(PROFILE, null));
-        if (!isFinite(lb)) return false; /* no body weight on the dashboard yet */
+        if (!isFinite(lb)) lb = 150;
 
         var burns = readJson(BURNS, []);
         if (!Array.isArray(burns)) burns = [];
@@ -101,14 +103,15 @@
             return !isTypedSteps(entry);
         });
 
-        if (mine && Math.round(Number(mine.stepCount)) === steps) {
+        var kcal = kcalForSteps(steps, lb);
+        if (mine && Math.round(Number(mine.stepCount)) === steps && Number(mine.kcal) === kcal) {
             /* Same count as last time: keep the entry as it is, so nothing is
                rewritten and the page is not reloaded for nothing. */
             kept.push(mine);
         } else {
             kept.push({
                 name: number(steps) + ' steps from Samsung Health',
-                kcal: kcalForSteps(steps, lb),
+                kcal: kcal,
                 stepCount: steps,
                 at: payload.syncedAt || new Date().toISOString(),
                 auto: MARK
