@@ -1,11 +1,11 @@
 package com.tr4ined.mealtracker
 
 import android.annotation.SuppressLint
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -41,6 +41,11 @@ import java.time.format.DateTimeFormatter
  * The dashboard in a WebView, with the phone's own step count read from
  * Health Connect (which is where Samsung Health puts it) and handed to the
  * page. No account, no server: the steps live on the phone.
+ *
+ * Health Connect itself is not the same on every phone: on Android 14 and
+ * later it is part of the system, on Android 13 and below it is an app from
+ * the Play Store. Every state it can be in is spelled out on the strip at the
+ * bottom of the screen, with the one action that fixes it.
  */
 class MainActivity : ComponentActivity() {
 
@@ -48,13 +53,16 @@ class MainActivity : ComponentActivity() {
 
     private val ink = Color.parseColor("#0E1311")
     private val paper = Color.parseColor("#EDEAE3")
+    private val muted = Color.parseColor("#8A9A93")
     private val mint = Color.parseColor("#7BD8B0")
     private val stripBg = Color.parseColor("#16201C")
 
     private lateinit var webView: WebView
     private lateinit var strip: LinearLayout
     private lateinit var stripText: TextView
+    private lateinit var stripDetail: TextView
     private lateinit var stripButton: Button
+    private lateinit var stripSecond: Button
 
     private val prefs by lazy { getSharedPreferences("steps", Context.MODE_PRIVATE) }
     private val readSteps = HealthPermission.getReadPermission(StepsRecord::class)
@@ -62,8 +70,6 @@ class MainActivity : ComponentActivity() {
 
     private var loaded = false
     private var syncing = false
-    private var askedThisLaunch = false
-    private var stripAction: () -> Unit = {}
 
     private val client: HealthConnectClient? by lazy {
         try {
@@ -74,6 +80,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val handler = Handler(Looper.getMainLooper())
+
     private val poll = object : Runnable {
         override fun run() {
             refresh()
@@ -81,14 +88,40 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** The permission screen never came back: Health Connect is not opening. */
+    private val askWatchdog = object : Runnable {
+        override fun run() {
+            prefs.edit().putBoolean("askFailed", true).apply()
+            showStripForState()
+        }
+    }
+
+    /** Asked once, a moment after the first screen is up, never from onCreate. */
+    private val firstAsk = object : Runnable {
+        override fun run() {
+            prefs.edit().putBoolean("askedOnce", true).apply()
+            ask()
+        }
+    }
+
     private val askForSteps = registerForActivityResult(
         PermissionController.createRequestPermissionResultContract()
     ) { granted ->
+        handler.removeCallbacks(askWatchdog)
         if (granted.contains(readSteps)) {
+            prefs.edit().putBoolean("askFailed", false).apply()
             hideStrip()
             refresh()
         } else {
-            showStrip("Steps are off, so nothing here can count them.", "Allow steps") { ask() }
+            prefs.edit().putBoolean("askFailed", false).apply()
+            showStrip(
+                "Steps are still off, so nothing here can count them.",
+                "Allow steps",
+                detail(),
+                "Open Health Connect",
+                { ask() },
+                { openHealthConnect() }
+            )
         }
     }
 
@@ -98,12 +131,12 @@ class MainActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this) {
             if (webView.canGoBack()) webView.goBack() else finish()
         }
-        if (sdkStatus() == HealthConnectClient.SDK_AVAILABLE) {
+        if (hcStatus() == HealthConnectClient.SDK_AVAILABLE) {
             refresh(firstLoad = true)
         } else {
             loaded = true
             loadSite()
-            showStrip(unavailableText(), "Open Health Connect") { openHealthConnect() }
+            showUnavailable()
         }
     }
 
@@ -112,11 +145,16 @@ class MainActivity : ComponentActivity() {
         if (loaded) refresh()
         handler.removeCallbacks(poll)
         handler.postDelayed(poll, FIVE_MINUTES)
+        if (!prefs.getBoolean("askedOnce", false)) {
+            handler.removeCallbacks(firstAsk)
+            handler.postDelayed(firstAsk, 900)
+        }
     }
 
     override fun onPause() {
         super.onPause()
         handler.removeCallbacks(poll)
+        handler.removeCallbacks(firstAsk)
     }
 
     // ---------------------------------------------------------------- steps
@@ -153,10 +191,6 @@ class MainActivity : ComponentActivity() {
         }
         if (!granted.contains(readSteps)) {
             setState("permission", "", 0L)
-            if (!askedThisLaunch) {
-                askedThisLaunch = true
-                ask()
-            }
             return false
         }
         val zone = ZoneId.systemDefault()
@@ -206,37 +240,169 @@ class MainActivity : ComponentActivity() {
         webView.post { webView.evaluateJavascript(script, null) }
     }
 
-    private fun sdkStatus(): Int = try {
+    // ------------------------------------------------------ health connect
+
+    private fun hcStatus(): Int = try {
         HealthConnectClient.getSdkStatus(this)
     } catch (e: Throwable) {
         HealthConnectClient.SDK_UNAVAILABLE
     }
 
+    /** Is there anything on this phone that can show Health Connect's screens? */
+    private fun hcUiPresent(): Boolean = try {
+        packageManager.resolveActivity(Intent(HC_SETTINGS), 0) != null
+    } catch (e: Throwable) {
+        false
+    }
+
+    private fun detail(): String {
+        val state = when (hcStatus()) {
+            HealthConnectClient.SDK_AVAILABLE -> "ready"
+            HealthConnectClient.SDK_UNAVAILABLE_PROVIDER_UPDATE_REQUIRED -> "needs an update"
+            else -> "not installed"
+        }
+        return "Android " + Build.VERSION.RELEASE + " \u00b7 Health Connect " + state
+    }
+
     private fun ask() {
+        /* Always try the real request first: a phone can have a working
+           Health Connect whose settings screen does not answer the intent. */
         try {
             askForSteps.launch(wanted)
+            handler.removeCallbacks(askWatchdog)
+            handler.postDelayed(askWatchdog, 6000)
         } catch (e: Throwable) {
-            showStrip("Could not open the Health Connect permission screen.", "Try again") { ask() }
+            prefs.edit().putBoolean("askFailed", true).apply()
+            showStripForState()
         }
     }
 
     private fun openHealthConnect() {
-        val market = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.google.android.apps.healthdata"))
+        val tries = listOf(
+            Intent(HC_SETTINGS),
+            Intent("android.settings.HEALTH_CONNECT_SETTINGS"),
+            Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + HC_PACKAGE)),
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=" + HC_PACKAGE))
+        )
+        for (intent in tries) {
+            try {
+                startActivity(intent)
+                return
+            } catch (e: Throwable) {
+                /* next one */
+            }
+        }
+        showStrip(
+            "Nothing on this phone would open Health Connect. In Settings, search for Health Connect and allow meal tracker++ to read Steps.",
+            null,
+            detail(),
+            null,
+            {},
+            {}
+        )
+    }
+
+    private fun openPlayStore() {
         try {
-            startActivity(market)
-        } catch (e: ActivityNotFoundException) {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=com.google.android.apps.healthdata")))
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + HC_PACKAGE)))
+            return
+        } catch (e: Throwable) {
+            /* fall through to the web listing */
+        }
+        try {
+            startActivity(
+                Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("https://play.google.com/store/apps/details?id=" + HC_PACKAGE)
+                )
+            )
+        } catch (e: Throwable) {
+            showStrip(
+                "Could not open the Play Store. Install Health Connect from the Play Store, then come back.",
+                null,
+                detail(),
+                null,
+                {},
+                {}
+            )
         }
     }
 
-    private fun unavailableText(): String =
-        "Health Connect is not on this phone yet. It reads the steps Samsung Health already counts."
+    private fun showUnavailable() {
+        if (hcStatus() == HealthConnectClient.SDK_UNAVAILABLE_PROVIDER_UPDATE_REQUIRED) {
+            showStrip(
+                "Health Connect is on this phone but too old to share steps. Update it, then come back.",
+                "Update",
+                detail(),
+                null,
+                { openPlayStore() },
+                {}
+            )
+        } else {
+            showStrip(
+                "Health Connect is not on this phone. It is the free app from Google that reads the steps Samsung Health already counts.",
+                "Get it",
+                detail(),
+                null,
+                { openPlayStore() },
+                {}
+            )
+        }
+    }
 
     private fun showStripForState() {
-        when (prefs.getString("status", "")) {
-            "permission" -> showStrip("meal tracker++ can count your steps from Samsung Health. Nothing leaves the phone.", "Allow steps") { ask() }
-            "unavailable" -> showStrip(unavailableText(), "Open Health Connect") { openHealthConnect() }
-            "error" -> showStrip("Health Connect would not hand over today's steps.", "Try again") { refresh() }
+        val status = prefs.getString("status", "") ?: ""
+        val asked = prefs.getBoolean("askedOnce", false)
+        val failed = prefs.getBoolean("askFailed", false)
+        when (status) {
+            "permission" -> {
+                if (!hcUiPresent()) {
+                    showStrip(
+                        "Health Connect is on this phone but its screens are not opening. Install or update it, then come back.",
+                        "Play Store",
+                        detail(),
+                        "Try again",
+                        { openPlayStore() },
+                        { refresh() }
+                    )
+                } else if (failed) {
+                    showStrip(
+                        "Health Connect did not show its permission screen. Open it and allow meal tracker++ to read Steps.",
+                        "Open Health Connect",
+                        detail(),
+                        "Allow steps",
+                        { openHealthConnect() },
+                        { ask() }
+                    )
+                } else if (asked) {
+                    showStrip(
+                        "Steps are off, so nothing here can count them.",
+                        "Allow steps",
+                        detail(),
+                        "Open Health Connect",
+                        { ask() },
+                        { openHealthConnect() }
+                    )
+                } else {
+                    showStrip(
+                        "meal tracker++ can count your steps from Samsung Health. Nothing leaves the phone.",
+                        "Allow steps",
+                        detail(),
+                        "Open Health Connect",
+                        { ask() },
+                        { openHealthConnect() }
+                    )
+                }
+            }
+            "unavailable" -> showUnavailable()
+            "error" -> showStrip(
+                "Health Connect would not hand over today's steps.",
+                "Try again",
+                detail(),
+                "Open Health Connect",
+                { refresh() },
+                { openHealthConnect() }
+            )
             else -> hideStrip()
         }
     }
@@ -266,10 +432,9 @@ class MainActivity : ComponentActivity() {
         root.addView(webView, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
 
         strip = LinearLayout(this)
-        strip.orientation = LinearLayout.HORIZONTAL
-        strip.gravity = Gravity.CENTER_VERTICAL
+        strip.orientation = LinearLayout.VERTICAL
         strip.setBackgroundColor(stripBg)
-        strip.setPadding(dp(16), dp(10), dp(10), dp(10))
+        strip.setPadding(dp(16), dp(10), dp(16), dp(12))
         strip.visibility = View.GONE
 
         stripText = TextView(this)
@@ -277,27 +442,71 @@ class MainActivity : ComponentActivity() {
         stripText.textSize = 13f
         stripText.setLineSpacing(0f, 1.15f)
 
+        stripDetail = TextView(this)
+        stripDetail.setTextColor(muted)
+        stripDetail.textSize = 11f
+        stripDetail.visibility = View.GONE
+
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        row.setPadding(0, dp(8), 0, 0)
+
+        stripSecond = Button(this)
+        stripSecond.setTextColor(mint)
+        stripSecond.setBackgroundColor(Color.TRANSPARENT)
+        stripSecond.textSize = 13f
+        stripSecond.isAllCaps = false
+        stripSecond.setOnClickListener { }
+
         stripButton = Button(this)
         stripButton.setTextColor(ink)
         stripButton.setBackgroundColor(mint)
         stripButton.textSize = 13f
         stripButton.isAllCaps = false
-        stripButton.setOnClickListener { stripAction() }
+        stripButton.setOnClickListener { }
 
-        strip.addView(stripText, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        val buttonParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
-        buttonParams.leftMargin = dp(12)
-        strip.addView(stripButton, buttonParams)
+        row.addView(stripSecond, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        row.addView(stripButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+
+        strip.addView(stripText, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        strip.addView(stripDetail, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        strip.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         root.addView(strip, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         setContentView(root)
     }
 
-    private fun showStrip(message: String, action: String, onClick: () -> Unit) {
+    private fun showStrip(
+        message: String,
+        action: String?,
+        detailText: String?,
+        second: String?,
+        onAction: () -> Unit,
+        onSecond: () -> Unit
+    ) {
         if (!::strip.isInitialized) return
         stripText.text = message
-        stripButton.text = action
-        stripAction = onClick
+        if (detailText.isNullOrEmpty()) {
+            stripDetail.visibility = View.GONE
+        } else {
+            stripDetail.text = detailText
+            stripDetail.visibility = View.VISIBLE
+        }
+        if (action.isNullOrEmpty()) {
+            stripButton.visibility = View.GONE
+        } else {
+            stripButton.text = action
+            stripButton.visibility = View.VISIBLE
+            stripButton.setOnClickListener { onAction() }
+        }
+        if (second.isNullOrEmpty()) {
+            stripSecond.visibility = View.GONE
+        } else {
+            stripSecond.text = second
+            stripSecond.visibility = View.VISIBLE
+            stripSecond.setOnClickListener { onSecond() }
+        }
         strip.visibility = View.VISIBLE
     }
 
@@ -322,5 +531,7 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         const val FIVE_MINUTES = 5L * 60L * 1000L
+        const val HC_PACKAGE = "com.google.android.apps.healthdata"
+        const val HC_SETTINGS = "androidx.health.ACTION_HEALTH_CONNECT_SETTINGS"
     }
 }
