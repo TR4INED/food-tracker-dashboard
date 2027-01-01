@@ -1,19 +1,21 @@
-/* phone-steps.js — lets the Android app hand its step count to the dashboard.
+/* phone-steps.js — lets the Android app hand its Health Connect data to the dashboard.
  *
  * Loaded by index.html. In a normal browser nothing here runs: the page only
- * ever sees window.AndroidSteps inside the app. The steps are written into the
- * same day log the Burn tab writes to, so the Daily tab counts them like any
- * other activity, and no server is involved.
+ * ever sees window.AndroidSteps inside the app. Today's steps and today's
+ * workouts are written into the same day log the Burn tab writes to, so the
+ * Daily tab counts them like any other activity, and no server is involved.
  */
 (function () {
     'use strict';
 
     var BURNS = 'food-burns.v1';
     var PROFILE = 'food-burn-profile.v1';
-    var MARK = 'phone-steps';
+    var STEPS_MARK = 'phone-steps';
+    var SESSION_MARK = 'phone-exercise';
     var KEEP_DAYS = 14;
-    var RELOADS = 'phone-steps.reloads';
-    var MAX_RELOADS = 6;
+    var RELOAD_GAP = 4000;
+    var lastReload = 0;
+    var pendingReload = false;
 
     var mounted = false;
 
@@ -59,8 +61,8 @@
         return Math.round((2.74 * steps * (lb / 2.20462)) / 8368);
     }
 
-    function number(steps) {
-        return Number(steps).toLocaleString('en-US');
+    function number(value) {
+        return Number(value).toLocaleString('en-US');
     }
 
     /* "8,000 steps" is the name the Burn tab gives an entry it added itself. */
@@ -68,11 +70,8 @@
         return typeof entry.name === 'string' && /^[\d,.]+\s*steps$/i.test(entry.name.trim());
     }
 
-    function writeSteps(payload) {
+    function writeDay(payload) {
         if (!payload || payload.status !== 'ok') return false;
-
-        var steps = Math.round(Number(payload.steps));
-        if (!isFinite(steps) || steps <= 0) return false;
 
         var today = dayKey(new Date());
         if (payload.date && payload.date !== today) return false;
@@ -81,6 +80,10 @@
            Burn tab, so the first day is not skipped. */
         var lb = weightLb(readJson(PROFILE, null));
         if (!isFinite(lb)) lb = 150;
+
+        var total = Math.round(Number(payload.steps) || 0);
+        var inWorkouts = Math.round(Number(payload.workoutSteps) || 0);
+        var counted = Math.max(0, total - inWorkouts);
 
         var burns = readJson(BURNS, []);
         if (!Array.isArray(burns)) burns = [];
@@ -92,31 +95,59 @@
         }
         var entries = day && Array.isArray(day.entries) ? day.entries : [];
 
-        var mine = null;
+        var previousSteps = null;
         for (i = 0; i < entries.length; i += 1) {
-            if (entries[i] && entries[i].auto === MARK) mine = entries[i];
+            if (entries[i] && entries[i].auto === STEPS_MARK) previousSteps = entries[i];
         }
 
+        /* Keep what was put there by hand, drop everything the phone owns. */
         var kept = entries.filter(function (entry) {
             if (!entry) return false;
-            if (entry.auto === MARK) return false;
+            if (entry.auto === STEPS_MARK || entry.auto === SESSION_MARK) return false;
             return !isTypedSteps(entry);
         });
 
-        var kcal = kcalForSteps(steps, lb);
-        if (mine && Math.round(Number(mine.stepCount)) === steps && Number(mine.kcal) === kcal) {
-            /* Same count as last time: keep the entry as it is, so nothing is
-               rewritten and the page is not reloaded for nothing. */
-            kept.push(mine);
-        } else {
-            kept.push({
-                name: number(steps) + ' steps from Samsung Health',
-                kcal: kcal,
-                stepCount: steps,
-                at: payload.syncedAt || new Date().toISOString(),
-                auto: MARK
+        if (counted > 0) {
+            var kcal = kcalForSteps(counted, lb);
+            if (previousSteps && Math.round(Number(previousSteps.stepCount)) === counted && Number(previousSteps.kcal) === kcal) {
+                /* Same count as last time: keep the entry as it is, so nothing
+                   is rewritten and the page is not reloaded for nothing. */
+                kept.push(previousSteps);
+            } else {
+                kept.push({
+                    name: number(counted) + ' steps from Samsung Health',
+                    kcal: kcal,
+                    stepCount: counted,
+                    at: payload.syncedAt || new Date().toISOString(),
+                    auto: STEPS_MARK
+                });
+            }
+        }
+
+        var sessions = payload.sessions;
+        if (Array.isArray(sessions)) {
+            sessions.forEach(function (session) {
+                var burned = Math.round(Number(session.kcal) || 0);
+                if (burned <= 0) return;
+                var minutes = Math.round(Number(session.minutes) || 0);
+                var label = String(session.type || 'Workout');
+                if (minutes > 0) label += ' \u00b7 ' + minutes + ' min';
+                var entry = {
+                    name: label,
+                    kcal: burned,
+                    at: session.start || new Date().toISOString(),
+                    auto: SESSION_MARK,
+                    sessionId: session.id || label
+                };
+                var inside = Math.round(Number(session.steps) || 0);
+                if (inside > 0) entry.steps = inside;
+                kept.push(entry);
             });
         }
+
+        kept.sort(function (a, b) {
+            return String(a.at) < String(b.at) ? -1 : 1;
+        });
 
         var others = burns.filter(function (b) {
             return b && b.date !== today;
@@ -132,19 +163,24 @@
         return writeJson(BURNS, next);
     }
 
+    /* The page reads the day log once, when it draws itself, so a change made
+       after that has to be picked up by drawing it again. The write is
+       idempotent, so a reload cannot start a loop; the gap only stops a burst
+       of reloads within a second or two of each other. */
     function reloadOnce() {
-        var count = 0;
-        try {
-            count = parseInt(window.sessionStorage.getItem(RELOADS) || '0', 10) || 0;
-        } catch (e) {
-            count = 0;
+        var now = Date.now();
+        var wait = RELOAD_GAP - (now - lastReload);
+        if (wait > 0) {
+            if (pendingReload) return;
+            pendingReload = true;
+            window.setTimeout(function () {
+                pendingReload = false;
+                lastReload = Date.now();
+                window.location.reload();
+            }, wait);
+            return;
         }
-        if (count >= MAX_RELOADS) return;
-        try {
-            window.sessionStorage.setItem(RELOADS, String(count + 1));
-        } catch (e) {
-            /* nothing to do */
-        }
+        lastReload = now;
         window.location.reload();
     }
 
@@ -174,7 +210,7 @@
     }
 
     function apply(payload) {
-        var changed = writeSteps(payload);
+        var changed = writeDay(payload);
         /* The page has already drawn itself from the old day log, so it has to
            read it again. Before the page is up there is nothing to redo. */
         if (changed && mounted) {
