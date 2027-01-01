@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.tr4ined.mealtracker"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.tr4ined.mealtracker"
