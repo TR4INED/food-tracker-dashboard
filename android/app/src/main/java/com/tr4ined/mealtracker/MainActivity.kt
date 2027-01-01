@@ -29,9 +29,11 @@ import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.ExerciseSessionRecord
+import androidx.health.connect.client.records.MealType
 import androidx.health.connect.client.records.NutritionRecord
 import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.records.TotalCaloriesBurnedRecord
+import androidx.health.connect.client.records.metadata.DataOrigin
 import androidx.health.connect.client.request.AggregateRequest
 import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
@@ -336,7 +338,61 @@ class MainActivity : ComponentActivity() {
                 /* no food from another app, or it was not readable: fine */
             }
 
-            storeState("ok", today.format(DateTimeFormatter.ISO_LOCAL_DATE), total, workoutSteps, array, meals)
+            /* What the read actually saw, printed on the bar: the aggregate,
+               the raw rows behind it, and every app that wrote them. */
+            var rows = 0
+            var rawSum = 0L
+            val byOrigin = LinkedHashMap<String, Long>()
+            try {
+                val records = c.readRecords(
+                    ReadRecordsRequest(
+                        recordType = StepsRecord::class,
+                        timeRangeFilter = TimeRangeFilter.between(start, end)
+                    )
+                ).records
+                rows = records.size
+                for (record in records) {
+                    rawSum += record.count
+                    val pkg = record.metadata.dataOrigin.packageName
+                    byOrigin[pkg] = (byOrigin[pkg] ?: 0L) + record.count
+                }
+            } catch (e: Throwable) {
+                /* leave the zeros */
+            }
+            var topPkg = ""
+            var topSteps = 0L
+            for (entry in byOrigin) {
+                if (entry.value > topSteps) {
+                    topPkg = entry.key
+                    topSteps = entry.value
+                }
+            }
+            val filtered = if (topPkg.isEmpty()) {
+                -1L
+            } else {
+                try {
+                    c.aggregate(
+                        AggregateRequest(
+                            metrics = setOf(StepsRecord.COUNT_TOTAL),
+                            timeRangeFilter = TimeRangeFilter.between(start, end),
+                            dataOriginFilter = setOf(DataOrigin(topPkg))
+                        )
+                    )[StepsRecord.COUNT_TOTAL] ?: -1L
+                } catch (e: Throwable) {
+                    -1L
+                }
+            }
+            val origins = if (byOrigin.isEmpty()) {
+                "no step rows"
+            } else {
+                byOrigin.entries.joinToString(", ") { it.key + " " + it.value }
+            }
+            val diag = "all " + total + " \u00b7 raw " + rawSum + " \u00b7 " + rows + " rows\n" +
+                origins + "\n" +
+                "top " + (if (topPkg.isEmpty()) "-" else topPkg) + " " + filtered + " filtered\n" +
+                start.toString() + " \u2192 " + end.toString()
+
+            storeState("ok", today.format(DateTimeFormatter.ISO_LOCAL_DATE), total, workoutSteps, array, meals, diag)
             true
         } catch (e: Throwable) {
             setState("error", "", 0L)
@@ -345,7 +401,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setState(status: String, date: String, steps: Long) {
-        storeState(status, date, steps, 0L, JSONArray(), JSONArray())
+        storeState(status, date, steps, 0L, JSONArray(), JSONArray(), "")
     }
 
     private fun storeState(
@@ -354,7 +410,8 @@ class MainActivity : ComponentActivity() {
         steps: Long,
         workoutSteps: Long,
         sessions: JSONArray,
-        meals: JSONArray
+        meals: JSONArray,
+        diag: String
     ) {
         val json = JSONObject()
         json.put("status", status)
@@ -372,6 +429,7 @@ class MainActivity : ComponentActivity() {
             .putLong("steps", steps)
             .putInt("workouts", sessions.length())
             .putInt("meals", meals.length())
+            .putString("diag", diag)
             .putString("syncedAt", Instant.now().toString())
             .apply()
     }
@@ -380,10 +438,10 @@ class MainActivity : ComponentActivity() {
         prefs.getString("payload", "") ?: "{\"status\":\"unknown\"}"
 
     private fun mealName(type: Int): String = when (type) {
-        NutritionRecord.MEAL_TYPE_BREAKFAST -> "Breakfast"
-        NutritionRecord.MEAL_TYPE_LUNCH -> "Lunch"
-        NutritionRecord.MEAL_TYPE_DINNER -> "Dinner"
-        NutritionRecord.MEAL_TYPE_SNACK -> "Snack"
+        MealType.MEAL_TYPE_BREAKFAST -> "Breakfast"
+        MealType.MEAL_TYPE_LUNCH -> "Lunch"
+        MealType.MEAL_TYPE_DINNER -> "Dinner"
+        MealType.MEAL_TYPE_SNACK -> "Snack"
         else -> "Food"
     }
 
@@ -780,9 +838,11 @@ class MainActivity : ComponentActivity() {
             .withZone(zone)
             .format(LocalDate.now(zone).atStartOfDay(zone).toInstant())
         val meals = prefs.getInt("meals", 0)
+        val diag = prefs.getString("diag", "") ?: ""
         val detailLine = "since " + since + " " + zone.id +
             (if (time.isEmpty()) "" else " \u00b7 read " + time) +
-            (if (meals == 1) " \u00b7 1 food record" else if (meals > 1) " \u00b7 " + meals + " food records" else "")
+            (if (meals == 1) " \u00b7 1 food record" else if (meals > 1) " \u00b7 " + meals + " food records" else "") +
+            (if (diag.isEmpty()) "" else "\n" + diag)
         showStrip(line, "Refresh", detailLine, null, { refresh() }, {})
         stripButton.setBackgroundColor(Color.TRANSPARENT)
         stripButton.setTextColor(mint)
