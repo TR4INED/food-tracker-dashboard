@@ -28,17 +28,24 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
 import androidx.health.connect.client.permission.HealthPermission
+import androidx.health.connect.client.records.ExerciseSessionRecord
 import androidx.health.connect.client.records.StepsRecord
+import androidx.health.connect.client.records.TotalCaloriesBurnedRecord
 import androidx.health.connect.client.request.AggregateRequest
+import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * The dashboard in a WebView, with the phone's own step count read from
@@ -68,8 +75,11 @@ class MainActivity : ComponentActivity() {
     private lateinit var stripSecond: Button
 
     private val prefs by lazy { getSharedPreferences("steps", Context.MODE_PRIVATE) }
-    private val readSteps = HealthPermission.getReadPermission(StepsRecord::class)
-    private val wanted = setOf(readSteps)
+    private val wanted = setOf(
+        HealthPermission.getReadPermission(StepsRecord::class),
+        HealthPermission.getReadPermission(ExerciseSessionRecord::class),
+        HealthPermission.getReadPermission(TotalCaloriesBurnedRecord::class)
+    )
 
     private var loaded = false
     private var syncing = false
@@ -117,9 +127,8 @@ class MainActivity : ComponentActivity() {
         PermissionController.createRequestPermissionResultContract()
     ) { granted ->
         handler.removeCallbacks(askWatchdog)
-        if (granted.contains(readSteps)) {
+        if (granted.containsAll(wanted)) {
             prefs.edit().putBoolean("askFailed", false).apply()
-            hideStrip()
             refresh()
         } else {
             prefs.edit().putBoolean("askFailed", false).apply()
@@ -139,6 +148,14 @@ class MainActivity : ComponentActivity() {
         buildUi()
         onBackPressedDispatcher.addCallback(this) {
             if (webView.canGoBack()) webView.goBack() else finish()
+        }
+        if (prefs.getInt("permsVersion", 1) != PERMS_VERSION) {
+            /* The app now asks for workouts as well as steps: one screen, once. */
+            prefs.edit()
+                .putInt("permsVersion", PERMS_VERSION)
+                .putBoolean("askedOnce", false)
+                .putBoolean("askFailed", false)
+                .apply()
         }
         if (wantsRationale(intent)) {
             showRationale()
@@ -207,7 +224,7 @@ class MainActivity : ComponentActivity() {
                 pushToPage()
             }
             if (ok) {
-                hideStrip()
+                showOk()
             } else {
                 showStripForState()
             }
@@ -224,7 +241,7 @@ class MainActivity : ComponentActivity() {
         } catch (e: Throwable) {
             emptySet<String>()
         }
-        if (!granted.contains(readSteps)) {
+        if (!granted.containsAll(wanted)) {
             setState("permission", "", 0L)
             return false
         }
@@ -233,16 +250,64 @@ class MainActivity : ComponentActivity() {
         val start = today.atStartOfDay(zone).toInstant()
         val end = Instant.now()
         return try {
-            /* The total for the day, not a page of records: Health Connect adds
-               up every step record that overlaps today. */
-            val response = c.aggregate(
+            /* Totals for the day, not a page of records: Health Connect adds up
+               every record that overlaps today, in this phone's own time zone. */
+            val total = c.aggregate(
                 AggregateRequest(
                     metrics = setOf(StepsRecord.COUNT_TOTAL),
                     timeRangeFilter = TimeRangeFilter.between(start, end)
                 )
-            )
-            val total = response[StepsRecord.COUNT_TOTAL] ?: 0L
-            setState("ok", today.format(DateTimeFormatter.ISO_LOCAL_DATE), total)
+            )[StepsRecord.COUNT_TOTAL] ?: 0L
+
+            val sessions = c.readRecords(
+                ReadRecordsRequest(
+                    recordType = ExerciseSessionRecord::class,
+                    timeRangeFilter = TimeRangeFilter.between(start, end)
+                )
+            ).records
+
+            val array = JSONArray()
+            var workoutSteps = 0L
+            for (session in sessions) {
+                val minutes = Duration.between(session.startTime, session.endTime).toMinutes()
+                if (minutes < 1) continue
+                val window = TimeRangeFilter.between(session.startTime, session.endTime)
+                val kcal = try {
+                    val energy = c.aggregate(
+                        AggregateRequest(
+                            metrics = setOf(TotalCaloriesBurnedRecord.ENERGY_TOTAL),
+                            timeRangeFilter = window
+                        )
+                    )[TotalCaloriesBurnedRecord.ENERGY_TOTAL]
+                    if (energy == null) 0 else energy.inKilocalories.roundToInt()
+                } catch (e: Throwable) {
+                    0
+                }
+                if (kcal <= 0) continue
+                val stepsInside = try {
+                    c.aggregate(
+                        AggregateRequest(
+                            metrics = setOf(StepsRecord.COUNT_TOTAL),
+                            timeRangeFilter = window
+                        )
+                    )[StepsRecord.COUNT_TOTAL] ?: 0L
+                } catch (e: Throwable) {
+                    0L
+                }
+                workoutSteps += stepsInside
+                val item = JSONObject()
+                item.put("id", session.metadata.id)
+                item.put("type", exerciseName(session.exerciseType))
+                item.put("title", session.title ?: "")
+                item.put("start", session.startTime.toString())
+                item.put("end", session.endTime.toString())
+                item.put("minutes", minutes)
+                item.put("kcal", kcal)
+                item.put("steps", stepsInside)
+                array.put(item)
+            }
+
+            storeState("ok", today.format(DateTimeFormatter.ISO_LOCAL_DATE), total, workoutSteps, array)
             true
         } catch (e: Throwable) {
             setState("error", "", 0L)
@@ -251,22 +316,48 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setState(status: String, date: String, steps: Long) {
+        storeState(status, date, steps, 0L, JSONArray())
+    }
+
+    private fun storeState(status: String, date: String, steps: Long, workoutSteps: Long, sessions: JSONArray) {
+        val json = JSONObject()
+        json.put("status", status)
+        json.put("date", date)
+        json.put("steps", steps)
+        json.put("workoutSteps", workoutSteps)
+        json.put("sessions", sessions)
+        json.put("syncedAt", Instant.now().toString())
+        json.put("source", "Health Connect")
         prefs.edit()
+            .putString("payload", json.toString())
             .putString("status", status)
             .putString("date", date)
             .putLong("steps", steps)
+            .putInt("workouts", sessions.length())
             .putString("syncedAt", Instant.now().toString())
             .apply()
     }
 
-    private fun stateJson(): String {
-        val json = JSONObject()
-        json.put("status", prefs.getString("status", "unknown") ?: "unknown")
-        json.put("date", prefs.getString("date", "") ?: "")
-        json.put("steps", prefs.getLong("steps", 0L))
-        json.put("syncedAt", prefs.getString("syncedAt", "") ?: "")
-        json.put("source", "Health Connect")
-        return json.toString()
+    private fun stateJson(): String =
+        prefs.getString("payload", "") ?: "{\"status\":\"unknown\"}"
+
+    private fun exerciseName(type: Int): String = when (type) {
+        ExerciseSessionRecord.EXERCISE_TYPE_RUNNING -> "Running"
+        ExerciseSessionRecord.EXERCISE_TYPE_RUNNING_TREADMILL -> "Treadmill run"
+        ExerciseSessionRecord.EXERCISE_TYPE_WALKING -> "Walking"
+        ExerciseSessionRecord.EXERCISE_TYPE_BIKING -> "Cycling"
+        ExerciseSessionRecord.EXERCISE_TYPE_BIKING_STATIONARY -> "Stationary bike"
+        ExerciseSessionRecord.EXERCISE_TYPE_STRENGTH_TRAINING -> "Strength training"
+        ExerciseSessionRecord.EXERCISE_TYPE_WEIGHTLIFTING -> "Weightlifting"
+        ExerciseSessionRecord.EXERCISE_TYPE_SWIMMING_POOL -> "Pool swim"
+        ExerciseSessionRecord.EXERCISE_TYPE_YOGA -> "Yoga"
+        ExerciseSessionRecord.EXERCISE_TYPE_ELLIPTICAL -> "Elliptical"
+        ExerciseSessionRecord.EXERCISE_TYPE_ROWING_MACHINE -> "Rowing machine"
+        ExerciseSessionRecord.EXERCISE_TYPE_HIKING -> "Hiking"
+        ExerciseSessionRecord.EXERCISE_TYPE_STAIR_CLIMBING_MACHINE -> "Stair machine"
+        ExerciseSessionRecord.EXERCISE_TYPE_HIGH_INTENSITY_INTERVAL_TRAINING -> "HIIT"
+        ExerciseSessionRecord.EXERCISE_TYPE_OTHER_WORKOUT -> "Workout"
+        else -> "Exercise"
     }
 
     private fun pushToPage() {
@@ -329,6 +420,7 @@ class MainActivity : ComponentActivity() {
             parts.add("Health Connect " + (if (p.version.isEmpty()) "installed" else p.version))
         }
         parts.add("sdk " + p.sdk)
+        parts.add(ZoneId.systemDefault().id)
         if (!p.screens) parts.add("no screens")
         return parts.joinToString(" \u00b7 ")
     }
@@ -605,6 +697,8 @@ class MainActivity : ComponentActivity() {
             stripButton.visibility = View.GONE
         } else {
             stripButton.text = action
+            stripButton.setBackgroundColor(mint)
+            stripButton.setTextColor(ink)
             stripButton.visibility = View.VISIBLE
             stripButton.setOnClickListener { onAction() }
         }
@@ -616,6 +710,34 @@ class MainActivity : ComponentActivity() {
             stripSecond.setOnClickListener { onSecond() }
         }
         strip.visibility = View.VISIBLE
+    }
+
+    /** Everything is fine: the number the app is holding, and a way to re-read it. */
+    private fun showOk() {
+        if (!::strip.isInitialized) return
+        val steps = prefs.getLong("steps", 0L)
+        val stamp = prefs.getString("syncedAt", "") ?: ""
+        val time = try {
+            DateTimeFormatter.ofPattern("HH:mm")
+                .withZone(ZoneId.systemDefault())
+                .format(Instant.parse(stamp))
+        } catch (e: Throwable) {
+            ""
+        }
+        val workouts = prefs.getInt("workouts", 0)
+        val zone = ZoneId.systemDefault()
+        val line = String.format(Locale.US, "%,d", steps) + " steps" +
+            (if (workouts == 1) " \u00b7 1 workout" else if (workouts > 1) " \u00b7 " + workouts + " workouts" else "")
+        /* The window and the moment of the read, so it can be held against
+           what Health Connect's own screen says at the same time. */
+        val since = DateTimeFormatter.ofPattern("HH:mm")
+            .withZone(zone)
+            .format(LocalDate.now(zone).atStartOfDay(zone).toInstant())
+        val detailLine = "since " + since + " " + zone.id +
+            (if (time.isEmpty()) "" else " \u00b7 read " + time)
+        showStrip(line, "Refresh", detailLine, null, { refresh() }, {})
+        stripButton.setBackgroundColor(Color.TRANSPARENT)
+        stripButton.setTextColor(mint)
     }
 
     private fun hideStrip() {
@@ -650,7 +772,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private companion object {
-        const val FIVE_MINUTES = 5L * 60L * 1000L
+        const val FIVE_MINUTES = 2L * 60L * 1000L
+        const val PERMS_VERSION = 2
         const val HC_PACKAGE = "com.google.android.apps.healthdata"
         const val HC_SETTINGS = "androidx.health.ACTION_HEALTH_CONNECT_SETTINGS"
     }
