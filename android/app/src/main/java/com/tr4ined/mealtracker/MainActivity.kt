@@ -388,6 +388,7 @@ class MainActivity : ComponentActivity() {
                 byOrigin.entries.joinToString(", ") { it.key + " " + it.value }
             }
             val diag = "all " + total + " \u00b7 raw " + rawSum + " \u00b7 " + rows + " rows\n" +
+                "workout steps " + workoutSteps + " (energy counted from the workouts, not from these steps)\n" +
                 origins + "\n" +
                 "top " + (if (topPkg.isEmpty()) "-" else topPkg) + " " + filtered + " filtered\n" +
                 start.toString() + " \u2192 " + end.toString()
