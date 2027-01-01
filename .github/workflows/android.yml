@@ -41,12 +41,12 @@ jobs:
                   SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
                   if [ -x "$SDKMANAGER" ]; then
                     yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
-                    "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" > /dev/null 2>&1 || true
+                    "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" > /dev/null 2>&1 || true
                   fi
 
             - uses: gradle/actions/setup-gradle@v4
               with:
-                  gradle-version: "8.9"
+                  gradle-version: "8.13"
 
             - name: Build
               run: gradle --no-daemon -p android assembleDebug
