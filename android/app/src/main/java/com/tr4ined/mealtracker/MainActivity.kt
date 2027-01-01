@@ -29,6 +29,7 @@ import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.ExerciseSessionRecord
+import androidx.health.connect.client.records.NutritionRecord
 import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.records.TotalCaloriesBurnedRecord
 import androidx.health.connect.client.request.AggregateRequest
@@ -78,7 +79,8 @@ class MainActivity : ComponentActivity() {
     private val wanted = setOf(
         HealthPermission.getReadPermission(StepsRecord::class),
         HealthPermission.getReadPermission(ExerciseSessionRecord::class),
-        HealthPermission.getReadPermission(TotalCaloriesBurnedRecord::class)
+        HealthPermission.getReadPermission(TotalCaloriesBurnedRecord::class),
+        HealthPermission.getReadPermission(NutritionRecord::class)
     )
 
     private var loaded = false
@@ -307,7 +309,34 @@ class MainActivity : ComponentActivity() {
                 array.put(item)
             }
 
-            storeState("ok", today.format(DateTimeFormatter.ISO_LOCAL_DATE), total, workoutSteps, array)
+            /* Food that another app (MyFitnessPal, through Health Connect) has
+               already logged for today. */
+            val meals = JSONArray()
+            try {
+                val records = c.readRecords(
+                    ReadRecordsRequest(
+                        recordType = NutritionRecord::class,
+                        timeRangeFilter = TimeRangeFilter.between(start, end)
+                    )
+                ).records
+                for (record in records) {
+                    val kcal = record.energy?.inKilocalories ?: 0.0
+                    if (kcal <= 0.0) continue
+                    val item = JSONObject()
+                    item.put("id", record.metadata.id)
+                    item.put("meal", mealName(record.mealType))
+                    item.put("kcal", kcal.roundToInt())
+                    item.put("protein", record.protein?.inGrams ?: 0.0)
+                    item.put("fat", record.totalFat?.inGrams ?: 0.0)
+                    item.put("carbs", record.totalCarbohydrate?.inGrams ?: 0.0)
+                    item.put("at", record.startTime.toString())
+                    meals.put(item)
+                }
+            } catch (e: Throwable) {
+                /* no food from another app, or it was not readable: fine */
+            }
+
+            storeState("ok", today.format(DateTimeFormatter.ISO_LOCAL_DATE), total, workoutSteps, array, meals)
             true
         } catch (e: Throwable) {
             setState("error", "", 0L)
@@ -316,16 +345,24 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setState(status: String, date: String, steps: Long) {
-        storeState(status, date, steps, 0L, JSONArray())
+        storeState(status, date, steps, 0L, JSONArray(), JSONArray())
     }
 
-    private fun storeState(status: String, date: String, steps: Long, workoutSteps: Long, sessions: JSONArray) {
+    private fun storeState(
+        status: String,
+        date: String,
+        steps: Long,
+        workoutSteps: Long,
+        sessions: JSONArray,
+        meals: JSONArray
+    ) {
         val json = JSONObject()
         json.put("status", status)
         json.put("date", date)
         json.put("steps", steps)
         json.put("workoutSteps", workoutSteps)
         json.put("sessions", sessions)
+        json.put("meals", meals)
         json.put("syncedAt", Instant.now().toString())
         json.put("source", "Health Connect")
         prefs.edit()
@@ -334,12 +371,21 @@ class MainActivity : ComponentActivity() {
             .putString("date", date)
             .putLong("steps", steps)
             .putInt("workouts", sessions.length())
+            .putInt("meals", meals.length())
             .putString("syncedAt", Instant.now().toString())
             .apply()
     }
 
     private fun stateJson(): String =
         prefs.getString("payload", "") ?: "{\"status\":\"unknown\"}"
+
+    private fun mealName(type: Int): String = when (type) {
+        NutritionRecord.MEAL_TYPE_BREAKFAST -> "Breakfast"
+        NutritionRecord.MEAL_TYPE_LUNCH -> "Lunch"
+        NutritionRecord.MEAL_TYPE_DINNER -> "Dinner"
+        NutritionRecord.MEAL_TYPE_SNACK -> "Snack"
+        else -> "Food"
+    }
 
     private fun exerciseName(type: Int): String = when (type) {
         ExerciseSessionRecord.EXERCISE_TYPE_RUNNING -> "Running"
@@ -733,8 +779,10 @@ class MainActivity : ComponentActivity() {
         val since = DateTimeFormatter.ofPattern("HH:mm")
             .withZone(zone)
             .format(LocalDate.now(zone).atStartOfDay(zone).toInstant())
+        val meals = prefs.getInt("meals", 0)
         val detailLine = "since " + since + " " + zone.id +
-            (if (time.isEmpty()) "" else " \u00b7 read " + time)
+            (if (time.isEmpty()) "" else " \u00b7 read " + time) +
+            (if (meals == 1) " \u00b7 1 food record" else if (meals > 1) " \u00b7 " + meals + " food records" else "")
         showStrip(line, "Refresh", detailLine, null, { refresh() }, {})
         stripButton.setBackgroundColor(Color.TRANSPARENT)
         stripButton.setTextColor(mint)
@@ -773,7 +821,7 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         const val FIVE_MINUTES = 2L * 60L * 1000L
-        const val PERMS_VERSION = 2
+        const val PERMS_VERSION = 3
         const val HC_PACKAGE = "com.google.android.apps.healthdata"
         const val HC_SETTINGS = "androidx.health.ACTION_HEALTH_CONNECT_SETTINGS"
     }
