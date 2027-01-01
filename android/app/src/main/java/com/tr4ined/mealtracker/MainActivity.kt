@@ -1,6 +1,7 @@
 package com.tr4ined.mealtracker
 
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -30,6 +31,7 @@ import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.request.AggregateRequest
 import androidx.health.connect.client.time.TimeRangeFilter
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -100,6 +102,12 @@ class MainActivity : ComponentActivity() {
     /** Asked once, a moment after the first screen is up, never from onCreate. */
     private val firstAsk = object : Runnable {
         override fun run() {
+            /* Health Connect only opens its permission screen for an app that
+               is in front of the user, so wait for that rather than firing. */
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                handler.postDelayed(this, 800)
+                return
+            }
             prefs.edit().putBoolean("askedOnce", true).apply()
             ask()
         }
@@ -132,6 +140,9 @@ class MainActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this) {
             if (webView.canGoBack()) webView.goBack() else finish()
         }
+        if (wantsRationale(intent)) {
+            showRationale()
+        }
         if (probe().ready) {
             refresh(firstLoad = true)
         } else {
@@ -156,6 +167,29 @@ class MainActivity : ComponentActivity() {
         super.onPause()
         handler.removeCallbacks(poll)
         handler.removeCallbacks(firstAsk)
+    }
+
+    /** Health Connect's privacy link, on 13 and below and on 14 and later. */
+    private fun wantsRationale(intent: Intent?): Boolean {
+        val action = intent?.action ?: return false
+        return action == "android.intent.action.VIEW_PERMISSION_USAGE" ||
+            action == "androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE"
+    }
+
+    private fun showRationale() {
+        try {
+            AlertDialog.Builder(this)
+                .setTitle("Steps, and nothing else")
+                .setMessage(
+                    "meal tracker++ reads one thing from Health Connect: how many steps you have taken today. " +
+                        "It reads them so the Burn and Daily tabs can count them without you typing them in. " +
+                        "The number stays on this phone. Nothing is uploaded, and no other health data is read or written."
+                )
+                .setPositiveButton("Close", null)
+                .show()
+        } catch (e: Throwable) {
+            /* never let the dialog stop the app */
+        }
     }
 
     // ---------------------------------------------------------------- steps
