@@ -84,9 +84,14 @@
         var lb = weightLb(readJson(PROFILE, null));
         if (!isFinite(lb)) lb = 150;
 
+        /* The step number is Health Connect's own total, unmodified: it is what
+           he sees in Health Connect and what he expects here. The double count
+           is handled on the energy side instead, by not paying the walking
+           rate for the steps that fall inside a workout. */
         var total = Math.round(Number(payload.steps) || 0);
         var inWorkouts = Math.round(Number(payload.workoutSteps) || 0);
-        var counted = Math.max(0, total - inWorkouts);
+        var counted = total;
+        var stepKcal = kcalForSteps(Math.max(0, total - inWorkouts), lb);
 
         var burns = readJson(BURNS, []);
         if (!Array.isArray(burns)) burns = [];
@@ -111,7 +116,7 @@
         });
 
         if (counted > 0) {
-            var kcal = kcalForSteps(counted, lb);
+            var kcal = stepKcal;
             if (previousSteps && Math.round(Number(previousSteps.stepCount)) === counted && Number(previousSteps.kcal) === kcal) {
                 /* Same count as last time: keep the entry as it is, so nothing
                    is rewritten and the page is not reloaded for nothing. */
@@ -142,6 +147,10 @@
                     auto: SESSION_MARK,
                     sessionId: session.id || label
                 };
+                /* The steps inside the session travel with it, so the Burn
+                   tab's own line can show the arithmetic: the headline stays
+                   the Health Connect total, and the steps inside the workout
+                   stop paying the walking rate. */
                 var inside = Math.round(Number(session.steps) || 0);
                 if (inside > 0) entry.steps = inside;
                 kept.push(entry);
