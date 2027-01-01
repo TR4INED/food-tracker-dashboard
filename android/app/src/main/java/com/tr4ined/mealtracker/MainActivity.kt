@@ -27,7 +27,7 @@ import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.StepsRecord
-import androidx.health.connect.client.request.ReadRecordsRequest
+import androidx.health.connect.client.request.AggregateRequest
 import androidx.health.connect.client.time.TimeRangeFilter
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
@@ -164,13 +164,15 @@ class MainActivity : ComponentActivity() {
         val start = today.atStartOfDay(zone).toInstant()
         val end = Instant.now()
         return try {
-            val response = c.readRecords(
-                ReadRecordsRequest(
-                    recordType = StepsRecord::class,
+            /* The total for the day, not a page of records: Health Connect adds
+               up every step record that overlaps today. */
+            val response = c.aggregate(
+                AggregateRequest(
+                    metrics = setOf(StepsRecord.COUNT_TOTAL),
                     timeRangeFilter = TimeRangeFilter.between(start, end)
                 )
             )
-            val total = response.records.sumOf { it.count }
+            val total = response[StepsRecord.COUNT_TOTAL] ?: 0L
             setState("ok", today.format(DateTimeFormatter.ISO_LOCAL_DATE), total)
             true
         } catch (e: Throwable) {
