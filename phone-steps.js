@@ -9,9 +9,12 @@
     'use strict';
 
     var BURNS = 'food-burns.v1';
+    var DAYS = 'food-days.v1';
+    var SET_ASIDE = 'food-days.set-aside';
     var PROFILE = 'food-burn-profile.v1';
     var STEPS_MARK = 'phone-steps';
     var SESSION_MARK = 'phone-exercise';
+    var FOOD_MARK = 'phone-mfp';
     var KEEP_DAYS = 14;
     var RELOAD_GAP = 4000;
     var lastReload = 0;
@@ -163,6 +166,89 @@
         return writeJson(BURNS, next);
     }
 
+    /* Food another app has already logged for today (MyFitnessPal, through
+       Health Connect). It becomes the day's intake, and anything logged by
+       hand in the app for that day steps aside so the two cannot both count:
+       it is kept in its own key and put back if the phone stops reporting. */
+    function writeIntake(payload) {
+        if (!payload || payload.status !== 'ok') return false;
+
+        var today = dayKey(new Date());
+        var meals = Array.isArray(payload.meals)
+            ? payload.meals.filter(function (m) {
+                  return m && Number(m.kcal) > 0;
+              })
+            : [];
+
+        var days = readJson(DAYS, []);
+        if (!Array.isArray(days)) days = [];
+        var stash = readJson(SET_ASIDE, {});
+        if (!stash || typeof stash !== 'object' || Array.isArray(stash)) stash = {};
+
+        var day = null;
+        var i;
+        for (i = 0; i < days.length; i += 1) {
+            if (days[i] && days[i].date === today) day = days[i];
+        }
+        var entries = day && Array.isArray(day.entries) ? day.entries : [];
+
+        var hadFood = false;
+        var theirs = [];
+        for (i = 0; i < entries.length; i += 1) {
+            var entry = entries[i];
+            if (!entry) continue;
+            if (entry.auto === FOOD_MARK) hadFood = true;
+            else theirs.push(entry);
+        }
+
+        if (meals.length === 0 && !stash[today] && !hadFood) return false;
+
+        var next = [];
+        if (meals.length > 0) {
+            if (theirs.length > 0) {
+                stash[today] = theirs;
+                theirs = [];
+            }
+            meals.forEach(function (meal) {
+                var protein = Number(meal.protein) || 0;
+                next.push({
+                    name: String(meal.meal || 'Food') + ' \u00b7 MyFitnessPal',
+                    kcal: Math.round(Number(meal.kcal) || 0),
+                    protein: Math.round(protein * 10) / 10,
+                    leu: 0,
+                    leuEst: Math.round(protein * 0.08 * 100) / 100,
+                    at: meal.at || new Date().toISOString(),
+                    auto: FOOD_MARK,
+                    mfpId: meal.id || ''
+                });
+            });
+        } else if (stash[today]) {
+            next = stash[today];
+            delete stash[today];
+        }
+
+        next = next.concat(theirs);
+        next.sort(function (a, b) {
+            return String(a.at) < String(b.at) ? -1 : 1;
+        });
+
+        var others = days.filter(function (d) {
+            return d && d.date !== today;
+        });
+        var updated = [{ date: today, entries: next }].concat(others).sort(function (a, b) {
+            return a.date < b.date ? 1 : -1;
+        });
+
+        if (
+            JSON.stringify(readJson(DAYS, [])) === JSON.stringify(updated) &&
+            JSON.stringify(readJson(SET_ASIDE, {})) === JSON.stringify(stash)
+        ) {
+            return false;
+        }
+        writeJson(SET_ASIDE, stash);
+        return writeJson(DAYS, updated);
+    }
+
     /* The page reads the day log once, when it draws itself, so a change made
        after that has to be picked up by drawing it again. The write is
        idempotent, so a reload cannot start a loop; the gap only stops a burst
@@ -210,7 +296,9 @@
     }
 
     function apply(payload) {
-        var changed = writeDay(payload);
+        var changedDay = writeDay(payload);
+        var changedFood = writeIntake(payload);
+        var changed = changedDay || changedFood;
         /* The page has already drawn itself from the old day log, so it has to
            read it again. Before the page is up there is nothing to redo. */
         if (changed && mounted) {
